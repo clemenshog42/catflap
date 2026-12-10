@@ -56,6 +56,7 @@ class CatFlapProcessor:
         self.last_saved_frame = {}
         self.latest_crop = None
         self.last_num_detections = 0
+        self.last_max_conf = 0.0
 
         # FPS Tracking
         import time
@@ -79,6 +80,7 @@ class CatFlapProcessor:
         results = self.pipeline.run_detector(frame, track=self.use_tracking)
         # Number of cat faces in this frame (also unconfirmed tracks), used by the motion gate's idle probe
         self.last_num_detections = len(results.boxes) if results and results.boxes else 0
+        self.last_max_conf = float(results.boxes.conf.max()) if self.last_num_detections else 0.0
 
         if results and results.boxes:
             boxes = results.boxes.xyxy.cpu().numpy()

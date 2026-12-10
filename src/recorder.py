@@ -62,6 +62,13 @@ class ClipRecorder:
         self.writer.write(frame)
         self.frames += 1
 
+    def face(self, conf, min_conf):
+        """Highest face confidence of one processed frame (training analysis: do the cats show their face?)."""
+        if self.base is not None:
+            self.meta["max_face_conf"] = round(max(self.meta.get("max_face_conf", 0.0), conf), 3)
+            if conf >= min_conf:
+                self.meta["face_frames"] = self.meta.get("face_frames", 0) + 1
+
     def note(self, text):
         """Event during the episode (decision, flap movement, ...)."""
         if self.base is not None:
@@ -82,6 +89,8 @@ class ClipRecorder:
         writer.release()
         decisions = self.meta["decisions"]
         decision = "prey" if "prey" in decisions else "clean" if "clean" in decisions else "nocat"
+        self.meta.setdefault("face_frames", 0)
+        self.meta.setdefault("max_face_conf", 0.0)
         self.meta.update({"decision": decision, "frames": self.frames,
                           "duration_s": round(time.time() - self.started, 1), "fps": CLIP_FPS})
         name = f"{base}_{decision}"

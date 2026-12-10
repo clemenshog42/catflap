@@ -13,6 +13,7 @@ from motion import MotionDetector, MotionGate
 from catflap import SimulationCatflap, ServoCatflap
 from recorder import ClipRecorder, DropboxUploader, human_size
 from system_stats import SystemMonitor
+from training import FaceTrainer
 from state_machine import State, AccessState
 
 app = Flask(__name__)
@@ -35,7 +36,13 @@ flap_action_lock = threading.Lock()  # camera thread, timer and web requests all
 # auto:   detection decides (default)
 # open:   flap stays unlocked, detection only logs (e.g. so the cats get used to the new flap)
 # locked: flap stays locked, detection only logs
-OVERRIDE_MODES = ("auto", "open", "locked")
+# train:  flap opens for 30 s once a cat face was seen a few times, even with prey (teaches the cats to look at the camera)
+OVERRIDE_MODES = ("auto", "open", "locked", "train")
+MODE_TEXT = {"auto": "Mode: automatic (detection decides)",
+             "open": "Mode: always open (detection only logs)",
+             "locked": "Mode: always locked (detection only logs)",
+             "train": "Mode: training (opens after a cat face was seen, prey is not blocked)"}
+trainer = FaceTrainer()  # replaced with the CLI values at startup
 OVERRIDE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pi_override.json")
 override_mode = "auto"
 events = deque(maxlen=15)  # recent events for the web page
@@ -76,7 +83,17 @@ def auto_lock():
         return
     with flap_action_lock:
         flap.lock_in()
+    trainer.reset()
     log_event("Auto-lock after 30 s")
+
+def on_training_frame(max_conf, now):
+    """Training mode: unlock (or keep unlocked) once enough cat faces were seen."""
+    if trainer.update(max_conf, now):
+        if flap.is_locked_in:
+            log_event(f"Training: cat face seen {trainer.count}x, unlocking for 30 s")
+            with flap_action_lock:
+                flap.unlock_in()
+        schedule_auto_lock()  # every further sighting keeps it open for another 30 s
 
 def schedule_auto_lock():
     """Schedules the flap to automatically lock after 30 seconds."""
@@ -93,17 +110,16 @@ def apply_override(mode, persist=True):
     if persist:
         save_override(mode)
     cancel_auto_lock()
+    trainer.reset()
     with flap_action_lock:
         if mode == "open":
             flap.unlock_in()
         else:
-            # auto starts from the safe locked state; the next clean cat unlocks again
+            # auto/train start from the safe locked state; the next clean cat / shown face unlocks again
             flap.lock_in()
     if mode == "auto" and processor is not None:
         processor.state_machine.last_state = None  # a cat already in front of the flap triggers a fresh decision
-    log_event({"auto": "Mode: automatic (detection decides)",
-               "open": "Mode: always open (detection only logs)",
-               "locked": "Mode: always locked (detection only logs)"}[mode])
+    log_event(MODE_TEXT[mode])
 
 def on_access_state_changed(access_state):
     """Event listener triggered by the StateMachine when the global access decision changes."""
@@ -128,7 +144,7 @@ def on_access_state_changed(access_state):
 IDLE_INTERVAL = 0.2  # seconds between motion checks while idle (~5 Hz)
 
 def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_threshold=0.3,
-                motion_gate=True, motion_threshold=0.005, idle_after=5.0, idle_probe=2.0):
+                motion_gate=True, motion_threshold=0.015, idle_after=5.0, idle_probe=2.0, light_change=0.6):
     """Background thread that continuously processes frames from the Catflap.
 
     With motion_gate, the detection pipeline only runs while something moves (or a cat is still tracked);
@@ -142,12 +158,13 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
     # Subscribe to state changes to trigger the flap hardware
     processor.state_machine.subscribe(on_access_state_changed)
 
-    detector = MotionDetector(min_area=motion_threshold)
+    detector = MotionDetector(min_area=motion_threshold, light_change=light_change)
     gate = MotionGate(idle_after=idle_after)
     current_mode = MotionGate.ACTIVE if not motion_gate else gate.mode
     print(f"[Config] history={history_length} prey_threshold={prey_threshold} "
           f"motion_gate={'on' if motion_gate else 'off'} motion_threshold={motion_threshold} "
-          f"idle_after={idle_after}s idle_probe={idle_probe}s")
+          f"light_change={light_change} idle_after={idle_after}s idle_probe={idle_probe}s "
+          f"train={trainer.required} faces/{trainer.window}s conf>={trainer.min_conf}")
 
     frame_idx = 0  # counts processed frames only, so max_missed_frames keeps its meaning
     last_probe = float("-inf")
@@ -160,7 +177,7 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
 
             if motion_gate:
                 motion = detector.has_motion(frame)
-                reason = f"changed pixels {detector.last_ratio:.1%}"
+                reason = f"largest area {detector.last_blob:.1%}, changed {detector.last_ratio:.1%}"
                 if not motion and gate.mode == MotionGate.IDLE and idle_probe > 0 and loop_start - last_probe >= idle_probe:
                     # Idle probe: one full detection, wakes the gate if a cat face is visible
                     last_probe = loop_start
@@ -187,12 +204,20 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
             if current_mode == MotionGate.ACTIVE and not processed:
                 frame_idx += 1
                 processor.process_frame(frame, frame_idx)
+                processed = True
             elif current_mode == MotionGate.IDLE:
                 cv2.putText(frame, "IDLE (motion watch)",(10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (200, 200, 200), 2)
             if current_mode == MotionGate.ACTIVE and recorder is not None:
                 recorder.add(raw)
+            if processed:
+                # Face sightings: training unlock and clip statistics (also for idle probe frames)
+                if override_mode == "train":
+                    on_training_frame(processor.last_max_conf, loop_start)
+                if recorder is not None:
+                    recorder.face(processor.last_max_conf, trainer.min_conf)
             if override_mode != "auto":
-                label ="OVERRIDE: ALWAYS OPEN" if override_mode == "open" else "OVERRIDE: ALWAYS LOCKED"
+                label = {"open": "OVERRIDE: ALWAYS OPEN", "locked": "OVERRIDE: ALWAYS LOCKED",
+                         "train": f"TRAINING: faces {trainer.count}/{trainer.required}"}[override_mode]
                 cv2.putText(frame, label, (10, frame.shape[0] - 15), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 200, 255), 2)
 
             # Encode frame to JPEG
@@ -257,7 +282,8 @@ def get_status():
         params = {"history_length": sm.history_length, "prey_threshold": sm.threshold}
     return jsonify({"is_locked_in": flap.is_locked_in, "is_locked_out": flap.is_locked_out, "mode": current_mode,
                     "override": override_mode, "decision": decision, "cats": cats, "params": params,
-                    "events": list(events)})
+                    "events": list(events),
+                    "training": {"count": trainer.count, "required": trainer.required, "window": trainer.window}})
 
 @app.route('/api/override', methods=['GET', 'POST'])
 def override():
@@ -273,8 +299,8 @@ def override():
           properties:
             mode:
               type: string
-              enum: [auto, open, locked]
-              description: "auto = detection decides, open = always unlocked (cats get used to the flap), locked = always locked"
+              enum: [auto, open, locked, train]
+              description: "auto = detection decides, open = always unlocked (cats get used to the flap), locked = always locked, train = opens for 30 s after a cat face was seen a few times, even with prey"
     responses:
       200:
         description: Current operation mode
@@ -301,6 +327,14 @@ def system_status():
     data["detection_fps"] = round(processor.fps, 1) if processor is not None and current_mode == MotionGate.ACTIVE else 0.0
     return jsonify(data)
 
+def _clip_faces(name):
+    """Frames with a cat face in a clip (from its .json), None for clips recorded before this was logged."""
+    try:
+        with open(os.path.join(recorder.directory, name[:-4] + ".json")) as f:
+            return json.load(f).get("face_frames")
+    except (OSError, ValueError):
+        return None
+
 @app.route('/api/recordings', methods=['GET'])
 def list_recordings():
     """
@@ -320,6 +354,7 @@ def list_recordings():
         "limit": human_size(recorder.max_bytes),
         "dropbox": recorder.uploader.status if recorder.uploader is not None else None,
         "clips": [{"name": name, "size": human_size(size), "decision": decision,
+                   "faces": _clip_faces(name),
                    "label": time.strftime("%d.%m. %H:%M:%S", time.localtime(mtime))}
                   for name, size, decision, mtime in clips[:30]],
     })
@@ -411,7 +446,11 @@ if __name__ == "__main__":
     parser.add_argument("--history", type=int, default=10, help="Frames per cat before a decision (state machine history length)")
     parser.add_argument("--prey-threshold", type=float, default=0.3, help="Mean prey confidence over the history from which a cat counts as carrying prey")
     parser.add_argument("--no-motion-gate", dest="motion_gate", action="store_false", help="Run detection on every frame instead of only after motion")
-    parser.add_argument("--motion-threshold", type=float, default=0.005, help="Share of changed pixels (0..1) that counts as motion")
+    parser.add_argument("--motion-threshold", type=float, default=0.015, help="Share of the image (0..1) the largest moving area must cover for 2 checks in a row")
+    parser.add_argument("--light-change", type=float, default=0.6, help="Share of the image changing at once that counts as a light change, not motion (0 = off)")
+    parser.add_argument("--train-detections", type=int, default=3, help="Training mode: cat faces needed before the flap opens")
+    parser.add_argument("--train-window", type=float, default=10.0, help="Training mode: seconds in which those faces must be seen")
+    parser.add_argument("--train-conf", type=float, default=0.25, help="Training mode: minimum face confidence that counts as a sighting")
     parser.add_argument("--idle-after", type=float, default=5.0, help="Seconds without motion (and without tracked cats) before detection pauses")
     parser.add_argument("--idle-probe", type=float, default=2.0, help="While idle, run one full detection every N seconds to find cats that sit still (0 = off)")
     code_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -441,6 +480,7 @@ if __name__ == "__main__":
         exit(1)
 
     # Restore the operation mode from the last run (e.g. 'open' while the cats get used to the flap)
+    trainer = FaceTrainer(required=args.train_detections, window=args.train_window, min_conf=args.train_conf)
     saved_mode = load_override()
     if saved_mode != "auto":
         apply_override(saved_mode, persist=False)
@@ -451,7 +491,8 @@ if __name__ == "__main__":
     pipeline_thread = threading.Thread(
         target=camera_loop, 
         args=(args.save_uncertain if args.save_uncertain else None, not args.no_tracking,
-              args.history, args.prey_threshold, args.motion_gate, args.motion_threshold, args.idle_after, args.idle_probe),
+              args.history, args.prey_threshold, args.motion_gate, args.motion_threshold, args.idle_after, args.idle_probe,
+              args.light_change),
         daemon=True # Daemon thread dies when the main Flask app dies
     )
     pipeline_thread.start()

@@ -36,6 +36,17 @@ class TestClipRecorder(unittest.TestCase):
         self.assertEqual(len(meta["events"]), 2)
         self.assertEqual(rec.clips()[0][2], "prey")
 
+    def test_face_statistics(self):
+        rec = ClipRecorder(self.dir)
+        rec.start()
+        rec.add(frame())
+        for conf in (0.0, 0.1, 0.4, 0.8):
+            rec.face(conf, min_conf=0.25)
+        with open(rec.stop()[:-4] + ".json") as f:
+            meta = json.load(f)
+        self.assertEqual(meta["face_frames"], 2)
+        self.assertEqual(meta["max_face_conf"], 0.8)
+
     def test_episode_without_cat(self):
         rec = ClipRecorder(self.dir)
         rec.start()

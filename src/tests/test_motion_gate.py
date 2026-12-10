@@ -18,11 +18,39 @@ class TestMotionDetector(unittest.TestCase):
         results = [md.has_motion(scene()) for _ in range(20)]
         self.assertFalse(any(results))
 
-    def test_moving_object_is_motion(self):
+    def test_moving_object_is_motion_after_two_checks(self):
         md = MotionDetector()
         for _ in range(5):
             md.has_motion(scene())
-        self.assertTrue(md.has_motion(scene(rect_x=100)))
+        self.assertFalse(md.has_motion(scene(rect_x=100)))  # first check: not yet
+        self.assertTrue(md.has_motion(scene(rect_x=140)))   # still there: motion
+        self.assertGreater(md.last_blob, 0.05)
+
+    def test_single_frame_flicker_is_no_motion(self):
+        md = MotionDetector()
+        for _ in range(5):
+            md.has_motion(scene())
+        results = [md.has_motion(scene(rect_x=100)), md.has_motion(scene()), md.has_motion(scene())]
+        self.assertFalse(any(results))
+
+    def test_small_object_like_a_leaf_is_no_motion(self):
+        md = MotionDetector()
+        for _ in range(5):
+            md.has_motion(scene())
+        results = []
+        for i in range(10):  # 24x24 px leaf moving across the image
+            f = scene()
+            f[300:324, 100 + 30 * i:124 + 30 * i] = 230
+            results.append(md.has_motion(f))
+        self.assertFalse(any(results))
+
+    def test_sudden_light_change_resets_background(self):
+        md = MotionDetector()
+        for _ in range(5):
+            md.has_motion(scene(brightness=60))
+        results = [md.has_motion(scene(brightness=140)) for _ in range(5)]  # lights on / sun
+        self.assertFalse(any(results))
+        self.assertEqual(md.light_resets, 1)
 
     def test_slow_brightness_ramp_is_no_motion(self):
         md = MotionDetector()
@@ -34,6 +62,7 @@ class TestMotionDetector(unittest.TestCase):
         md.has_motion(np.zeros((480, 640, 4), dtype=np.uint8))
         frame = np.zeros((480, 640, 4), dtype=np.uint8)
         frame[100:300, 100:300] = 255
+        md.has_motion(frame)
         self.assertTrue(md.has_motion(frame))
 
 

@@ -48,6 +48,7 @@
   .mode:hover { border-color: var(--accent); }
   .mode.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
   .mode[data-mode=open].active { border-color: var(--warn); box-shadow: inset 0 0 0 1px var(--warn); }
+  .mode[data-mode=train].active { border-color: var(--ok); box-shadow: inset 0 0 0 1px var(--ok); }
   .mode[data-mode=locked].active { border-color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger); }
   .note { margin-top: 10px; padding: 10px 12px; border-radius: 10px; font-size: 13px;
           background: color-mix(in srgb, var(--warn) 14%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); }
@@ -139,9 +140,11 @@
       <div class="modes">
         <button class="mode" data-mode="auto"><strong>Automatic</strong><span>Detection decides: clean cats get in, cats with prey stay out.</span></button>
         <button class="mode" data-mode="open"><strong>Always open</strong><span>Flap stays unlocked, e.g. while the cats get used to it. Detection only logs.</span></button>
+        <button class="mode" data-mode="train"><strong>Training</strong><span>Opens for 30 s once the camera has seen a cat face <span id="train-n">3</span> times, even with prey. Teaches the cats to look at the camera.</span></button>
         <button class="mode" data-mode="locked"><strong>Always locked</strong><span>Nobody gets in. Detection only logs.</span></button>
       </div>
       <div class="note" id="open-note" hidden>The flap is held open. Prey is <b>not</b> blocked in this mode.</div>
+      <div class="note" id="train-note" hidden>Training: the flap opens for any cat that shows its face. Prey is <b>not</b> blocked in this mode.</div>
     </section>
 
     <section class="card">
@@ -150,6 +153,7 @@
       <div class="row"><span class="k">Detection</span><span class="v" id="s-det">–</span></div>
       <div class="row"><span class="k">Last decision</span><span class="v" id="s-dec">–</span></div>
       <div class="row"><span class="k">Cats in view</span><span class="v" id="s-cats">–</span></div>
+      <div class="row" id="row-train" hidden><span class="k">Faces seen (training)</span><span class="v" id="s-train">–</span></div>
       <div class="actions">
         <button class="btn" id="btn-unlock">Unlock 30 s</button>
         <button class="btn" id="btn-lock">Lock now</button>
@@ -188,6 +192,12 @@ async function refresh() {
     if (s.params.history_length) $('params').textContent = `history ${s.params.history_length} · threshold ${s.params.prey_threshold}`;
     document.querySelectorAll('.mode').forEach(b => b.classList.toggle('active', b.dataset.mode === s.override));
     $('open-note').hidden = s.override !== 'open';
+    $('train-note').hidden = s.override !== 'train';
+    $('row-train').hidden = s.override !== 'train';
+    if (s.training) {
+      $('train-n').textContent = s.training.required;
+      $('s-train').textContent = `${s.training.count} / ${s.training.required} in ${s.training.window} s`;
+    }
     $('events').innerHTML = s.events.length
       ? s.events.map(e => `<li><span class="time">${esc(e.time)}</span><span>${esc(e.text)}</span></li>`).join('')
       : '<li class="empty">No events yet</li>';
@@ -199,7 +209,8 @@ async function refreshClips() {
     const r = await (await fetch('/api/recordings')).json();
     $('clips').innerHTML = r.clips.length
       ? r.clips.map(c => `<li class="clip"><a href="/recordings/${encodeURIComponent(c.name)}" download>${esc(c.label)}</a>
-          <span class="tag ${c.decision === 'prey' ? 'prey' : c.decision === 'clean' ? 'clean' : ''}">${esc(c.decision)} · ${esc(c.size)}</span></li>`).join('')
+          <span class="tag ${c.decision === 'prey' ? 'prey' : c.decision === 'clean' ? 'clean' : ''}">${esc(c.decision)}${
+            c.faces === null || c.faces === undefined ? '' : c.faces > 0 ? ` · face ×${c.faces}` : ' · no face'} · ${esc(c.size)}</span></li>`).join('')
       : '<li class="empty">No recordings yet</li>';
     $('rec-info').textContent = r.enabled
       ? `${r.count} clips · ${r.total} of ${r.limit} used` + (r.dropbox ? ` · Dropbox: ${r.dropbox}` : '')
