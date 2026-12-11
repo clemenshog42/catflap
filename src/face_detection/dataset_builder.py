@@ -81,7 +81,7 @@ def _prepare_image(img, color_mode, apply_clahe):
 
 def _process_annotation(job):
     """Worker: one image + .cat file -> image and YOLO label in the split folder. Returns 1 if kept, else 0."""
-    img_path, cat_path, split_dir, color_mode, apply_clahe, box_args, max_size, preview_dir, class_id = job
+    img_path, cat_path, name, split_dir, color_mode, apply_clahe, box_args, max_size, preview_dir, class_id = job
     cv2.setNumThreads(1)  # parallel over images, not inside OpenCV
     try:
         with open(cat_path) as f:
@@ -103,7 +103,6 @@ def _process_annotation(job):
     if scale < 1.0:
         img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
 
-    name = os.path.basename(img_path)
     cv2.imwrite(os.path.join(split_dir, "images", name), img)
     with open(os.path.join(split_dir, "labels", os.path.splitext(name)[0] + ".txt"), "w") as f:
         f.write(f"{class_id} {x_c:.6f} {y_c:.6f} {bw:.6f} {bh:.6f}\n")
@@ -135,14 +134,27 @@ def build_dataset(input_dir, output_dir, source, model_path=None, color_mode="rg
     items = []
     
     if source == "annotation":
-        for root, _, files in os.walk(input_dir):
-            for f in files:
+        # The Kaggle copy of the Crawford dataset holds every image twice (CAT_00..CAT_06 and cats/). Duplicates
+        # would overwrite each other and leak the same image into train and val, so each image is kept once
+        # (same file name and size = same image); different images sharing a name get their folder as prefix.
+        seen, names, n_found = set(), set(), 0
+        for root, dirs, files in os.walk(input_dir):
+            dirs.sort()
+            for f in sorted(files):
                 if f.lower().endswith(('.jpg', '.jpeg', '.png')):
                     img_path = os.path.join(root, f)
                     cat_path = img_path + ".cat"
-                    if os.path.exists(cat_path):
-                        items.append((img_path, cat_path))
-        print(f"Found {len(items)} images with .cat annotations.")
+                    if not os.path.exists(cat_path):
+                        continue
+                    n_found += 1
+                    key = (f, os.path.getsize(img_path))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out_name = f if f not in names else f"{os.path.basename(root)}_{f}"
+                    names.add(out_name)
+                    items.append((img_path, cat_path, out_name))
+        print(f"Found {n_found} images with .cat annotations, {len(items)} unique (duplicates skipped).")
     elif source == "model":
         if not model_path:
             raise ValueError("model_path must be provided when source='model'")
@@ -171,9 +183,9 @@ def build_dataset(input_dir, output_dir, source, model_path=None, color_mode="rg
         box_args = dict(cheek=cheek, chin=chin, include_ears=include_ears, pad=pad)
         jobs, k = [], 0
         for split_name, split_items in dataset_splits.items():
-            for img_path, cat_path in split_items:
-                jobs.append((img_path, cat_path, os.path.join(output_dir, split_name), color_mode, apply_clahe,
-                             box_args, max_size, preview_dir if k < preview else None, class_id))
+            for img_path, cat_path, out_name in split_items:
+                jobs.append((img_path, cat_path, out_name, os.path.join(output_dir, split_name), color_mode,
+                             apply_clahe, box_args, max_size, preview_dir if k < preview else None, class_id))
                 k += 1
         workers = workers or os.cpu_count() or 1
         print(f"Processing {len(jobs)} images with {workers} workers...")
