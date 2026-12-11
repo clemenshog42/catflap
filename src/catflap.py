@@ -15,13 +15,28 @@ except ImportError:
 SENSOR_SIZE = (1296, 972)  # full field of view of the OV5647 (2x2 binned)
 
 
+def load_tuning(name):
+    """libcamera tuning file for Picamera2, e.g. "ov5647_noir.json" for a camera without IR filter
+    (the standard ov5647.json assumes an IR filter, so daylight IR turns the image orange).
+    None or "" = libcamera's default for the detected sensor."""
+    if not name:
+        return None
+    try:
+        tuning = Picamera2.load_tuning_file(name)
+        print(f"[Catflap Sensor] Tuning file {name}")
+        return tuning
+    except Exception as e:
+        print(f"[Catflap Sensor] Tuning file {name} not loaded ({e}), using the default")
+        return None
+
+
 class Catflap:
     """
     Base interface representing the physical Cat Flap hardware.
     Handles the camera initialization and defines the locking interface.
     """
     
-    def __init__(self, video_source=None, flip=False):
+    def __init__(self, video_source=None, flip=False, tuning=None):
         self.flip = flip
         self.is_locked_in = False
         self.is_locked_out = False
@@ -35,7 +50,7 @@ class Catflap:
             if Picamera2 is None:
                 raise RuntimeError("Error: Picamera2 is not installed and no alternative video_source was provided.")
             print("[Catflap Sensor] Initializing physical Picamera2...")
-            self.picam2 = Picamera2()
+            self.picam2 = Picamera2(tuning=load_tuning(tuning))
             # Read out the full sensor area (2x2 binned 1296x972 mode on the OV5647) and let the ISP scale it
             # down to 640x480. Without the sensor setting, libcamera may pick a smaller mode that covers
             # less of the sensor (= looks zoomed in).
@@ -113,8 +128,8 @@ class Catflap:
 
 class SimulationCatflap(Catflap):
     """A simulated cat flap that just prints state changes."""
-    def __init__(self, video_source=None, flip=False):
-        super().__init__(video_source, flip)
+    def __init__(self, video_source=None, flip=False, tuning=None):
+        super().__init__(video_source, flip, tuning)
         self.lock_in()
         self.lock_out()
 
@@ -137,8 +152,8 @@ class SimulationCatflap(Catflap):
 
 class ServoCatflap(Catflap):
     """A simple DIY cat flap with a single servo blocking the door."""
-    def __init__(self, gpio_pin=17, lock_value=1.0, unlock_value=-1.0, video_source=None, flip=False):
-        super().__init__(video_source, flip)
+    def __init__(self, gpio_pin=17, lock_value=1.0, unlock_value=-1.0, video_source=None, flip=False, tuning=None):
+        super().__init__(video_source, flip, tuning)
         self.lock_value = lock_value
         self.unlock_value = unlock_value
         
@@ -178,8 +193,8 @@ class ServoCatflap(Catflap):
 
 class SureCatflap(Catflap):
     """Advanced integration with a Sure Petcare API flap (Dual Lock)."""
-    def __init__(self, video_source=None, flip=False):
-        super().__init__(video_source, flip)
+    def __init__(self, video_source=None, flip=False, tuning=None):
+        super().__init__(video_source, flip, tuning)
         # TODO: Initialize SureFlap API authentication here
         self.unlock_in()
         self.unlock_out()

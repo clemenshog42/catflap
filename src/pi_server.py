@@ -442,6 +442,8 @@ if __name__ == "__main__":
     parser.add_argument("--video", type=str, default=None, help="Optional: Path to an input video file to use instead of the camera")
     parser.add_argument("--simulate-servo", action="store_true", help="Run without initializing the physical servo motor")
     parser.add_argument("--flip", action="store_true", help="Flip the camera feed 180 degrees")
+    parser.add_argument("--tuning", default="ov5647_noir.json",
+                        help="libcamera tuning file (ov5647_noir.json for a camera without IR filter; '' = libcamera default)")
     parser.add_argument("--no-tracking", dest="no_tracking", action="store_true", help="Disable ByteTrack; all cats share one global history")
     parser.add_argument("--history", type=int, default=10, help="Frames per cat before a decision (state machine history length)")
     parser.add_argument("--prey-threshold", type=float, default=0.3, help="Mean prey confidence over the history from which a cat counts as carrying prey")
@@ -472,9 +474,9 @@ if __name__ == "__main__":
     # Initialize the central Catflap hardware
     try:
         if args.simulate_servo:
-            flap = SimulationCatflap(video_source=args.video, flip=args.flip)
+            flap = SimulationCatflap(video_source=args.video, flip=args.flip, tuning=args.tuning)
         else:
-            flap = ServoCatflap(gpio_pin=args.gpio, video_source=args.video, flip=args.flip)
+            flap = ServoCatflap(gpio_pin=args.gpio, video_source=args.video, flip=args.flip, tuning=args.tuning)
     except RuntimeError as e:
         print(e)
         exit(1)
