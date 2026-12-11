@@ -67,7 +67,9 @@
   .clip { justify-content: space-between; align-items: center; }
   .clip a { color: var(--accent); text-decoration: none; font-weight: 600; overflow-wrap: anywhere; }
   .tag { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border); white-space: nowrap; }
-  .tag.prey { color: var(--danger); } .tag.clean { color: var(--ok); }
+  .tag.prey { color: var(--danger); } .tag.clean { color: var(--ok); } .tag.face { color: var(--accent); }
+  .note.hot { margin: 0 0 10px; background: color-mix(in srgb, var(--danger) 14%, transparent);
+              border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
   .empty { color: var(--muted); font-size: 14px; }
   .health { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
   .big { font-size: 34px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
@@ -149,6 +151,7 @@
 
     <section class="card">
       <h2>Status</h2>
+      <div class="note hot" id="thermal-note" hidden></div>
       <div class="row"><span class="k">Flap</span><span class="v" id="s-flap">–</span></div>
       <div class="row"><span class="k">Detection</span><span class="v" id="s-det">–</span></div>
       <div class="row"><span class="k">Last decision</span><span class="v" id="s-dec">–</span></div>
@@ -182,10 +185,19 @@ async function refresh() {
     const s = await (await fetch('/api/status')).json();
     const locked = s.is_locked_in;
     pill($('pill-flap'), locked ? 'danger' : 'ok', locked ? 'Flap locked' : 'Flap open');
-    pill($('pill-det'), s.mode === 'active' ? 'accent' : '', s.mode === 'active' ? 'Detecting' : 'Idle');
+    const hot = s.mode === 'thermal';
+    pill($('pill-det'), hot ? 'danger' : s.mode === 'active' ? 'accent' : '',
+         hot ? 'Paused: too hot' : s.mode === 'active' ? 'Detecting' : 'Idle');
     $('s-flap').textContent = locked ? 'Locked' : 'Open';
-    $('s-det').textContent = s.mode === 'active' ? 'Running' : 'Idle (motion watch)';
-    $('s-dec').textContent = {GRANTED: 'Clean cat → open', DENIED: 'Prey → locked'}[s.decision] || '–';
+    $('s-det').textContent = hot ? 'Paused (Pi too hot)' : s.mode === 'active' ? 'Running' : 'Idle (motion watch)';
+    const dec = {GRANTED: 'Clean cat → open', DENIED: 'Prey → locked', TRAINING_OPEN: 'Face seen → open (training)'}[s.decision];
+    $('s-dec').textContent = dec ? (s.decision_time ? `${dec} · ${s.decision_time}` : dec) : '–';
+    const th = s.thermal || {};
+    $('thermal-note').hidden = !th.paused;
+    if (th.paused) {
+      $('thermal-note').innerHTML = `<b>Pi too hot</b> (${esc(th.reason)}): the flap is held open and the detection is paused. ` +
+        `It resumes below ${th.resume_at} °C. Prey is <b>not</b> blocked meanwhile.`;
+    }
     $('s-cats').textContent = s.cats.length
       ? s.cats.map(c => `#${c.id} ${c.state.replaceAll('_', ' ').toLowerCase()} (${c.history}/${s.params.history_length})`).join(', ')
       : 'none';
@@ -209,7 +221,7 @@ async function refreshClips() {
     const r = await (await fetch('/api/recordings')).json();
     $('clips').innerHTML = r.clips.length
       ? r.clips.map(c => `<li class="clip"><a href="/recordings/${encodeURIComponent(c.name)}" download>${esc(c.label)}</a>
-          <span class="tag ${c.decision === 'prey' ? 'prey' : c.decision === 'clean' ? 'clean' : ''}">${esc(c.decision)}${
+          <span class="tag ${['prey', 'clean', 'face'].includes(c.decision) ? c.decision : ''}">${esc(c.decision)}${
             c.faces === null || c.faces === undefined ? '' : c.faces > 0 ? ` · face ×${c.faces}` : ' · no face'} · ${esc(c.size)}</span></li>`).join('')
       : '<li class="empty">No recordings yet</li>';
     $('rec-info').textContent = r.enabled
@@ -254,7 +266,9 @@ async function refreshSystem() {
     $('h-proc').textContent = fmt(s.cpu_process_pct, ' %', 1) + (s.process_mb ? ` · ${s.process_mb} MB` : '');
     $('h-clock').textContent = s.cpu_mhz ? `${s.cpu_mhz} / ${s.cpu_max_mhz} MHz` : '–';
     $('h-fan').textContent = s.fan_pct === null || s.fan_pct === undefined ? '–'
+      : s.fan_stalled ? `NOT SPINNING (${s.fan_pct} %, 0 rpm)`
       : `${s.fan_pct} %` + (s.fan_rpm !== null ? (s.fan_rpm === 0 && s.fan_pct > 0 ? ' · 0 rpm?' : ` · ${s.fan_rpm} rpm`) : '');
+    $('h-fan').style.color = s.fan_stalled ? 'var(--danger)' : '';
     $('h-fps').textContent = s.detection_fps ? `${s.detection_fps} FPS` : 'idle';
     $('h-mem').textContent = fmt(s.memory_pct, ' %');
     $('h-disk').textContent = s.disk_free_gb === null || s.disk_free_gb === undefined ? '–' : `${s.disk_free_gb} GB`;

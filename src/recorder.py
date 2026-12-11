@@ -73,10 +73,13 @@ class ClipRecorder:
         """Event during the episode (decision, flap movement, ...)."""
         if self.base is not None:
             self.meta["events"].append({"t": round(time.time() - self.started, 1), "text": text})
-            if "prey" in text.lower():
+            lower = text.lower()
+            if "prey" in lower:
                 self.meta["decisions"].append("prey")
-            elif "clean" in text.lower():
+            elif "clean" in lower:
                 self.meta["decisions"].append("clean")
+            elif "training" in lower and "unlocking" in lower:
+                self.meta["decisions"].append("face")  # training mode opened the flap for a shown face
 
     def stop(self):
         """Closes the clip; returns the final video path or None."""
@@ -88,7 +91,7 @@ class ClipRecorder:
             return None
         writer.release()
         decisions = self.meta["decisions"]
-        decision = "prey" if "prey" in decisions else "clean" if "clean" in decisions else "nocat"
+        decision = next((d for d in ("prey", "clean", "face") if d in decisions), "nocat")
         self.meta.setdefault("face_frames", 0)
         self.meta.setdefault("max_face_conf", 0.0)
         self.meta.update({"decision": decision, "frames": self.frames,

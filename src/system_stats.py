@@ -46,14 +46,24 @@ def decode_throttled(value):
     return now, since_boot
 
 
-def health(temp, throttled_now):
+FAN_STALL_PCT = 20  # fan driven at least this much but reporting 0 rpm = not spinning
+
+
+def fan_stalled(fan_pct, fan_rpm):
+    return fan_pct is not None and fan_rpm is not None and fan_pct >= FAN_STALL_PCT and fan_rpm == 0
+
+
+def health(temp, throttled_now, fan_pct=None, fan_rpm=None):
     """ok / warm / hot plus a short explanation for the page."""
+    fan_note = f"; fan not spinning ({fan_pct:.0f} % power, 0 rpm)" if fan_stalled(fan_pct, fan_rpm) else ""
     if throttled_now:
-        return "hot", "Pi is limiting itself now: " + ", ".join(throttled_now)
+        return "hot", "Pi is limiting itself now: " + ", ".join(throttled_now) + fan_note
     if temp is not None and temp >= TEMP_HOT:
-        return "hot", f"Temperature at or above {TEMP_HOT:.0f} °C"
+        return "hot", f"Temperature at or above {TEMP_HOT:.0f} °C" + fan_note
     if temp is not None and temp >= TEMP_WARN:
-        return "warm", f"Temperature above {TEMP_WARN:.0f} °C"
+        return "warm", f"Temperature above {TEMP_WARN:.0f} °C" + fan_note
+    if fan_note:
+        return "warm", "Fan not spinning" + fan_note[len("; fan not spinning"):]
     return "ok", "Within safe limits"
 
 
@@ -88,7 +98,9 @@ class SystemMonitor:
         freq_max = _read("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
         pwm = _read(f"{self.fan_dir}/pwm1") if self.fan_dir else None
         rpm = _read(f"{self.fan_dir}/fan1_input") if self.fan_dir else None
-        level, reason = health(temp, now)
+        fan_pct = round(pwm / 255 * 100) if pwm is not None else None
+        fan_rpm = int(rpm) if rpm is not None else None
+        level, reason = health(temp, now, fan_pct, fan_rpm)
         s = {
             "time": time.time(),
             "temperature_c": round(temp, 1) if temp is not None else None,
@@ -101,8 +113,9 @@ class SystemMonitor:
             "load_1m": round(psutil.getloadavg()[0], 2) if psutil and hasattr(psutil, "getloadavg") else None,
             "cpu_mhz": round(freq / 1000) if freq else None,
             "cpu_max_mhz": round(freq_max / 1000) if freq_max else None,
-            "fan_pct": round(pwm / 255 * 100) if pwm is not None else None,
-            "fan_rpm": int(rpm) if rpm is not None else None,
+            "fan_pct": fan_pct,
+            "fan_rpm": fan_rpm,
+            "fan_stalled": fan_stalled(fan_pct, fan_rpm),
             "memory_pct": psutil.virtual_memory().percent if psutil else None,
             "process_mb": round(self.proc.memory_info().rss / 1024 ** 2) if psutil else None,
             "uptime_s": int(time.time() - psutil.boot_time()) if psutil else None,

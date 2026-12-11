@@ -53,6 +53,24 @@ class TestClipRecorder(unittest.TestCase):
         rec.add(frame())
         self.assertTrue(rec.stop().endswith("_nocat.mp4"))
 
+    def test_training_unlock_is_labelled_face(self):
+        rec = ClipRecorder(self.dir)
+        rec.start("cat seen by idle probe")
+        rec.add(frame())
+        rec.note("Training: cat face seen 3x, unlocking for 30 s")
+        rec.note("Auto-lock after 30 s")
+        path = rec.stop()
+        self.assertTrue(path.endswith("_face.mp4"))
+        self.assertEqual(rec.clips()[0][2], "face")
+
+    def test_clean_decision_beats_face(self):
+        rec = ClipRecorder(self.dir)
+        rec.start()
+        rec.add(frame())
+        rec.note("Training: cat face seen 3x, unlocking for 30 s")
+        rec.note("Detected clean cat (flap not moved, mode train)")
+        self.assertTrue(rec.stop().endswith("_clean.mp4"))
+
     def test_stop_without_frames_writes_nothing(self):
         rec = ClipRecorder(self.dir)
         rec.start()

@@ -65,6 +65,51 @@ class MotionDetector:
         return self.streak >= self.persist
 
 
+class IdleProbe:
+    """While idle, one full detection every `interval` seconds finds cats that sit still (no motion).
+
+    A probe only wakes the pipeline if the face confidence is at least min_conf on `hits` probes in a row:
+    the detector runs at conf 0.1, and on an empty scene it often reports a weak "face" (0.12-0.17), which
+    used to wake the Pi every few seconds all day long.
+    Back-off: after `backoff_after` episodes in a row without a cat, the interval doubles with every further
+    such episode (up to max_interval); one episode with a cat resets it.
+    """
+
+    def __init__(self, interval=2.0, min_conf=0.3, hits=1, backoff_after=3, max_interval=10.0):
+        self.interval = interval
+        self.min_conf = min_conf
+        self.hits = max(1, hits)
+        self.backoff_after = backoff_after
+        self.max_interval = max(interval, max_interval)
+        self.last = float("-inf")
+        self.streak = 0
+        self.empty_episodes = 0
+
+    @property
+    def current_interval(self):
+        extra = self.empty_episodes - self.backoff_after + 1
+        if self.backoff_after <= 0 or extra <= 0:
+            return self.interval
+        return min(self.max_interval, self.interval * 2 ** extra)
+
+    def due(self, now):
+        return self.interval > 0 and now - self.last >= self.current_interval
+
+    def check(self, max_conf, now):
+        """Result of one probe (highest face confidence). True = wake the pipeline."""
+        self.last = now
+        self.streak = self.streak + 1 if max_conf >= self.min_conf else 0
+        if self.streak >= self.hits:
+            self.streak = 0
+            return True
+        return False
+
+    def episode_end(self, cat_seen):
+        """An active episode ended; cat_seen = a cat face (>= min_conf) or a decision occurred in it."""
+        self.empty_episodes = 0 if cat_seen else self.empty_episodes + 1
+        self.streak = 0
+
+
 class MotionGate:
     """Decides whether the detection pipeline runs.
 

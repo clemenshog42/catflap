@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from motion import MotionDetector, MotionGate
+from motion import MotionDetector, MotionGate, IdleProbe
 
 
 def scene(brightness=80, rect_x=None):
@@ -95,6 +95,49 @@ class TestMotionGate(unittest.TestCase):
         gate.step(True, False, now=4.0)
         self.assertEqual(gate.step(False, False, now=8.0)[0], MotionGate.ACTIVE)
         self.assertEqual(gate.step(False, False, now=9.0)[0], MotionGate.IDLE)
+
+
+class TestIdleProbe(unittest.TestCase):
+    def test_weak_face_on_empty_scene_does_not_wake(self):
+        # What the Pi saw all day: the detector reports a 0.12-0.17 "face" on the empty floor
+        probe = IdleProbe(interval=2.0, min_conf=0.4, hits=2)
+        self.assertFalse(any(probe.check(c, t * 2.0) for t, c in enumerate([0.13, 0.16, 0.17, 0.12, 0.15])))
+
+    def test_clear_face_on_two_probes_in_a_row_wakes(self):
+        probe = IdleProbe(interval=2.0, min_conf=0.4, hits=2)
+        self.assertFalse(probe.check(0.9, 0.0))
+        self.assertTrue(probe.check(0.85, 2.0))
+
+    def test_a_miss_in_between_restarts_the_count(self):
+        probe = IdleProbe(interval=2.0, min_conf=0.4, hits=2)
+        self.assertFalse(probe.check(0.9, 0.0))
+        self.assertFalse(probe.check(0.1, 2.0))
+        self.assertFalse(probe.check(0.9, 4.0))
+        self.assertTrue(probe.check(0.9, 6.0))
+
+    def test_due_follows_the_interval(self):
+        probe = IdleProbe(interval=2.0)
+        self.assertTrue(probe.due(0.0))
+        probe.check(0.0, 0.0)
+        self.assertFalse(probe.due(1.9))
+        self.assertTrue(probe.due(2.0))
+        self.assertFalse(IdleProbe(interval=0).due(100.0))  # 0 = probe off
+
+    def test_backoff_after_empty_episodes_and_reset_by_a_cat(self):
+        probe = IdleProbe(interval=2.0, backoff_after=3, max_interval=30.0)
+        intervals = []
+        for _ in range(7):
+            probe.episode_end(cat_seen=False)
+            intervals.append(probe.current_interval)
+        self.assertEqual(intervals, [2.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0])
+        probe.episode_end(cat_seen=True)
+        self.assertEqual(probe.current_interval, 2.0)
+
+    def test_backoff_off(self):
+        probe = IdleProbe(interval=2.0, backoff_after=0)
+        for _ in range(10):
+            probe.episode_end(cat_seen=False)
+        self.assertEqual(probe.current_interval, 2.0)
 
 
 if __name__ == '__main__':
