@@ -13,6 +13,8 @@ except ImportError:
     Picamera2 = None
 
 SENSOR_SIZE = (1296, 972)  # full field of view of the OV5647 (2x2 binned)
+LORES_SIZE = (160, 120)  # small greyscale stream for the motion check (same size as MotionDetector works on)
+IDLE_FRAME_US = 200000  # frame duration while idle (5 fps): the loop only checks for motion at ~5 Hz then
 
 
 def load_tuning(name):
@@ -45,6 +47,10 @@ class Catflap:
         self.video_source = video_source
         self.picam2 = None
         self.cap = None
+        self.last_lores = None  # Y plane (grey) of the lores stream for the current frame, None without one
+        self.has_lores = False
+        self.active_frame_limits = None
+        self.idle = False
         
         if self.video_source is None:
             if Picamera2 is None:
@@ -54,13 +60,21 @@ class Catflap:
             # Read out the full sensor area (2x2 binned 1296x972 mode on the OV5647) and let the ISP scale it
             # down to 640x480. Without the sensor setting, libcamera may pick a smaller mode that covers
             # less of the sensor (= looks zoomed in).
-            try:
-                config = self.picam2.create_preview_configuration(main={"size": (640, 480)}, sensor={"output_size": SENSOR_SIZE})
-                self.picam2.configure(config)
-            except Exception as e:
-                print(f"[Catflap Sensor] Sensor mode {SENSOR_SIZE} not available ({e}), using default mode")
-                config = self.picam2.create_preview_configuration(main={"size": (640, 480)})
-                self.picam2.configure(config)
+            # A second, small YUV stream (lores) from the ISP feeds the motion check: its Y plane is already a
+            # small greyscale image, so the 640x480 frame needs no resize/colour conversion while idle.
+            lores = {"size": LORES_SIZE, "format": "YUV420"}
+            config = None
+            for kwargs in ({"lores": lores, "sensor": {"output_size": SENSOR_SIZE}}, {"sensor": {"output_size": SENSOR_SIZE}},
+                           {"lores": lores}, {}):
+                try:
+                    config = self.picam2.create_preview_configuration(main={"size": (640, 480)}, **kwargs)
+                    self.picam2.configure(config)
+                    break
+                except Exception as e:
+                    print(f"[Catflap Sensor] Camera configuration {list(kwargs)} not available ({e})")
+            self.has_lores = config.get("lores") is not None
+            self.active_frame_limits = tuple(config.get("controls", {}).get("FrameDurationLimits", (100, 83333)))
+            print(f"[Catflap Sensor] lores stream: {self.has_lores}, frame duration limits {self.active_frame_limits} us")
             self.picam2.start()
             try:
                 # Use the widest possible crop of the selected mode (no digital zoom)
@@ -81,9 +95,18 @@ class Catflap:
         if self.picam2 is not None:
             while True:
                 try:
-                    image = self.picam2.capture_array("main")
+                    if self.has_lores:
+                        request = self.picam2.capture_request()
+                        try:
+                            image = request.make_array("main")
+                            # Y plane of the YUV420 buffer (rows beyond the height are U/V, columns beyond the width padding)
+                            self.last_lores = request.make_array("lores")[:LORES_SIZE[1], :LORES_SIZE[0]]
+                        finally:
+                            request.release()
+                    else:
+                        image = self.picam2.capture_array("main")
                     if self.flip:
-                        image = cv2.flip(image, -1)
+                        image = cv2.flip(image, -1)  # the lores image is not flipped: motion does not care
                     yield image
                 except Exception as e:
                     print(f"[Catflap Sensor] Camera stopped: {e}")
@@ -105,6 +128,17 @@ class Catflap:
             fps = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
             return width, height, fps
         return 640, 480, 30.0
+
+    def set_idle(self, idle):
+        """Slow the camera down while nothing happens (less ISP/libcamera work); full rate again when active."""
+        if self.picam2 is None or idle == self.idle:
+            return
+        self.idle = idle
+        limits = (IDLE_FRAME_US, IDLE_FRAME_US) if idle else self.active_frame_limits
+        try:
+            self.picam2.set_controls({"FrameDurationLimits": limits})
+        except Exception as e:
+            print(f"[Catflap Sensor] Could not set frame duration {limits}: {e}")
 
     def close(self):
         if self.picam2 is not None:

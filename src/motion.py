@@ -43,7 +43,16 @@ class MotionDetector:
         return cv2.GaussianBlur(gray, (5, 5), 0)
 
     def has_motion(self, frame):
-        gray = self._prepare(frame)
+        return self._step(self._prepare(frame))
+
+    def has_motion_gray(self, gray):
+        """Same check on a greyscale image, e.g. the Y plane of the camera's small lores stream
+        (already grey and usually already at `size`, so no colour conversion and no resize of the big frame)."""
+        if gray.shape[:2] != (self.size[1], self.size[0]):
+            gray = cv2.resize(gray, self.size, interpolation=cv2.INTER_AREA)
+        return self._step(cv2.GaussianBlur(gray, (5, 5), 0))
+
+    def _step(self, gray):
         if self.background is None:
             self.background = gray.astype("float32")
             self.last_ratio = 0.0

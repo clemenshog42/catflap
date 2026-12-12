@@ -223,9 +223,10 @@ async function refreshClips() {
       ? r.clips.map(c => `<li class="clip"><a href="/recordings/${encodeURIComponent(c.name)}" download>${esc(c.label)}</a>
           <span class="tag ${['prey', 'clean', 'face'].includes(c.decision) ? c.decision : ''}">${esc(c.decision)}${
             c.faces === null || c.faces === undefined ? '' : c.faces > 0 ? ` · face ×${c.faces}` : ' · no face'} · ${esc(c.size)}</span></li>`).join('')
-      : '<li class="empty">No recordings yet</li>';
+      : `<li class="empty">${r.in_ram ? 'All clips uploaded' : 'No recordings yet'}</li>`;
     $('rec-info').textContent = r.enabled
-      ? `${r.count} clips · ${r.total} of ${r.limit} used` + (r.dropbox ? ` · Dropbox: ${r.dropbox}` : '')
+      ? (r.in_ram ? `${r.count} clips waiting for upload (RAM) · ${r.total} of ${r.limit}`
+                  : `${r.count} clips · ${r.total} of ${r.limit} used`) + (r.dropbox ? ` · Dropbox: ${r.dropbox}` : '')
       : 'Recording is off';
   } catch (e) {}
 }

@@ -65,6 +65,24 @@ class TestMotionDetector(unittest.TestCase):
         md.has_motion(frame)
         self.assertTrue(md.has_motion(frame))
 
+    def test_lores_grey_input_matches_bgr_input(self):
+        """The Pi feeds the Y plane of the 160x120 lores stream; the result must match the BGR path."""
+        import cv2
+        bgr, grey = MotionDetector(), MotionDetector()
+        frames = [scene()] * 5 + [scene(rect_x=x) for x in (100, 140, 180)] + [scene()] * 3
+        for f in frames:
+            y = cv2.cvtColor(cv2.resize(f, (160, 120), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            self.assertEqual(bgr.has_motion(f), grey.has_motion_gray(y))
+            self.assertAlmostEqual(bgr.last_blob, grey.last_blob, places=3)
+
+    def test_grey_input_of_other_size_is_resized(self):
+        md = MotionDetector()
+        md.has_motion_gray(np.zeros((240, 320), dtype=np.uint8))
+        f = np.zeros((240, 320), dtype=np.uint8)
+        f[50:200, 50:200] = 255
+        md.has_motion_gray(f)
+        self.assertTrue(md.has_motion_gray(f))
+
 
 class TestMotionGate(unittest.TestCase):
     def test_starts_idle_and_wakes_on_motion(self):

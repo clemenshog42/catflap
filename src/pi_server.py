@@ -24,6 +24,7 @@ swagger = Swagger(app)
 pipeline_thread = None
 current_frame_mjpeg = None
 current_frame_seq = 0  # increases with every new JPEG, so the stream only sends new frames
+stream_clients = 0  # open /video_feed connections; without one, no JPEG is encoded (saves CPU)
 current_mode = "idle"
 frame_lock = threading.Lock()
 
@@ -165,6 +166,8 @@ THERMAL_INTERVAL = 1.0  # seconds between stream frames while the detection is p
 
 def publish_frame(frame):
     global current_frame_mjpeg, current_frame_seq
+    if stream_clients <= 0:
+        return
     ret, buffer = cv2.imencode('.jpg', frame)
     if ret:
         with frame_lock:
@@ -228,6 +231,8 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
           f"train={trainer.required} faces/{trainer.window}s conf>={trainer.min_conf}")
 
     frame_idx = 0  # counts processed frames only, so max_missed_frames keeps its meaning
+    if motion_gate:
+        flap.set_idle(True)  # the gate starts idle: camera at the slow idle rate
     last_thermal_check = float("-inf")
     episode_cat = False  # a cat face or a decision in the current active episode (for the probe back-off)
     decision_at_start = None
@@ -245,6 +250,7 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
                         if clip:
                             print(f"[Recorder] Saved {os.path.basename(clip)}")
                     gate.mode = MotionGate.IDLE
+                    flap.set_idle(True)
                     detector.background = None  # the scene may look different after the pause
             if thermal.paused:
                 current_mode = THERMAL_MODE
@@ -258,10 +264,13 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
                 current_mode = MotionGate.ACTIVE if not motion_gate else gate.mode
 
             processed = False
-            raw = frame.copy() if recorder is not None else None  # clips keep the frames without overlays
-
+            # clips keep the frames without overlays; copied only when the frame may be recorded
+            raw = frame.copy() if recorder is not None and not motion_gate else None
             if motion_gate:
-                motion = detector.has_motion(frame)
+                lores = getattr(flap, "last_lores", None)  # small grey camera stream, if the camera has one
+                motion = detector.has_motion_gray(lores) if lores is not None else detector.has_motion(frame)
+                if recorder is not None and (recorder.recording or motion or probe.due(loop_start)):
+                    raw = frame.copy()
                 reason = f"largest area {detector.last_blob:.1%}, changed {detector.last_ratio:.1%}"
                 if not motion and gate.mode == MotionGate.IDLE and probe.due(loop_start):
                     # Idle probe: one full detection; wakes the gate only after clear faces on several probes
@@ -274,6 +283,7 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
                 mode, changed = gate.step(motion, bool(processor.state_machine.tracks), loop_start)
                 if changed:
                     print(f"[Motion] {mode.upper()} ({reason})")
+                    flap.set_idle(mode == MotionGate.IDLE)  # camera frame rate: slow while idle
                     if mode == MotionGate.ACTIVE:
                         episode_cat = False
                         decision_at_start = dict(last_decision)
@@ -300,7 +310,7 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
                 processed = True
             elif current_mode == MotionGate.IDLE:
                 cv2.putText(frame, "IDLE (motion watch)",(10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (200, 200, 200), 2)
-            if current_mode == MotionGate.ACTIVE and recorder is not None:
+            if current_mode == MotionGate.ACTIVE and raw is not None:
                 recorder.add(raw)
             if processed:
                 if current_mode == MotionGate.ACTIVE and processor.last_max_conf >= probe.min_conf:
@@ -455,7 +465,9 @@ def list_recordings():
         "count": len(clips),
         "total": human_size(recorder.total_bytes()),
         "limit": human_size(recorder.max_bytes),
+        "in_ram": recorder.directory.startswith("/dev/shm"),
         "dropbox": recorder.uploader.status if recorder.uploader is not None else None,
+        "pending": recorder.uploader.pending if recorder.uploader is not None else None,
         "clips": [{"name": name, "size": human_size(size), "decision": decision,
                    "faces": _clip_faces(name),
                    "label": time.strftime("%d.%m. %H:%M:%S", time.localtime(mtime))}
@@ -513,7 +525,17 @@ def unlock_flap():
 # --- Web UI ---
 
 def generate_mjpeg_stream():
-    """Yields frames to the HTTP client from the global buffer."""
+    """Yields frames to the HTTP client from the global buffer (JPEGs are only encoded while a client is open)."""
+    global stream_clients
+    with frame_lock:
+        stream_clients += 1
+    try:
+        yield from _mjpeg_frames()
+    finally:
+        with frame_lock:
+            stream_clients -= 1
+
+def _mjpeg_frames():
     last_seq = -1
     while True:
         with frame_lock:
@@ -579,8 +601,9 @@ if __name__ == "__main__":
     parser.add_argument("--thermal-min-pause", type=float, default=300.0, help="Minimum length (s) of a thermal pause")
     code_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     parser.add_argument("--no-record", dest="record", action="store_false", help="Do not save a video clip per detection episode")
-    parser.add_argument("--record-dir", type=str, default=os.path.join(code_dir, "recordings"), help="Folder for the recorded clips")
-    parser.add_argument("--record-max-gb", type=float, default=5.0, help="Oldest clips are deleted above this folder size")
+    # Clips are kept in RAM (tmpfs) only until they are uploaded to Dropbox, so the USB stick sees no video writes
+    parser.add_argument("--record-dir", type=str, default="/dev/shm/catflap_clips", help="Folder for the clips until their upload (RAM by default)")
+    parser.add_argument("--record-max-mb", type=float, default=300.0, help="Oldest clips are dropped above this folder size (backlog while Dropbox is unreachable)")
     parser.add_argument("--record-max-minutes", type=float, default=5.0, help="Maximum length of one clip")
     parser.add_argument("--dropbox-env", type=str, default=os.path.join(code_dir, "dropbox.env"),
                         help="File with DROPBOX_APP_KEY / DROPBOX_APP_SECRET / DROPBOX_REFRESH_TOKEN; upload is off without it")
@@ -590,9 +613,11 @@ if __name__ == "__main__":
     thermal = ThermalGuard(pause_at=args.thermal_pause, resume_at=args.thermal_resume, min_pause=args.thermal_min_pause)
     if args.record:
         uploader = DropboxUploader(args.dropbox_env)
-        recorder = ClipRecorder(os.path.abspath(args.record_dir), max_bytes=int(args.record_max_gb * 1024 ** 3),
+        recorder = ClipRecorder(os.path.abspath(args.record_dir), max_bytes=int(args.record_max_mb * 1024 ** 2),
                                 max_seconds=args.record_max_minutes * 60, uploader=uploader)
-        print(f"[Recorder] Clips in {recorder.directory} (max {args.record_max_gb} GB), Dropbox: {uploader.status}")
+        print(f"[Recorder] Clips in {recorder.directory} (max {args.record_max_mb:.0f} MB), Dropbox: {uploader.status}")
+        if not uploader.enabled:
+            print("[Recorder] WARNING: Dropbox not configured, clips stay in the folder until the size limit drops them")
     
     # Initialize the central Catflap hardware
     try:
