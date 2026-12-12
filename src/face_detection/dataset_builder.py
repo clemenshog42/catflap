@@ -1,3 +1,4 @@
+import hashlib
 import os
 import cv2
 import numpy as np
@@ -118,6 +119,61 @@ def _process_annotation(job):
     return 1
 
 
+def _content_hashes(path):
+    """md5 of the file bytes and a 64-bit difference hash (dHash) of the image, for duplicate detection."""
+    with open(path, "rb") as f:
+        data = f.read()
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return path, hashlib.md5(data).hexdigest(), None
+    small = cv2.resize(img, (9, 8), interpolation=cv2.INTER_AREA)
+    bits = (small[:, 1:] > small[:, :-1]).flatten()
+    return path, hashlib.md5(data).hexdigest(), int("".join("1" if b else "0" for b in bits), 2)
+
+
+def group_near_duplicates(hashes, max_dist=4):
+    """Union-find over dHashes: images whose hashes differ in at most max_dist bits form one group
+    (re-encoded or slightly resized copies). Returns one group id per hash."""
+    n = len(hashes)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    arr = np.array([h if h is not None else 0 for h in hashes], dtype=np.uint64)
+    valid = np.array([h is not None for h in hashes])
+    for i in range(n):
+        if not valid[i]:
+            continue
+        x = np.bitwise_xor(arr[i + 1:], arr[i])
+        dist = np.unpackbits(x.view(np.uint8).reshape(-1, 8), axis=1).sum(axis=1)
+        for j in np.nonzero((dist <= max_dist) & valid[i + 1:])[0]:
+            a, b = find(i), find(i + 1 + int(j))
+            if a != b:
+                parent[a] = b
+    return [find(i) for i in range(n)]
+
+
+def split_groups(items, groups, splits, seed):
+    """Splits items into train/val/test so that all items of one group land in the same split."""
+    by_group = {}
+    for item, g in zip(items, groups):
+        by_group.setdefault(g, []).append(item)
+    keys = sorted(by_group, key=lambda g: sorted(str(x) for x in by_group[g])[0])
+    random.Random(seed).shuffle(keys)
+    n_total = len(items)
+    limits = (splits[0] * n_total, (splits[0] + splits[1]) * n_total)
+    out, count = {"train": [], "val": [], "test": []}, 0
+    for g in keys:
+        name = "train" if count < limits[0] else "val" if count < limits[1] else "test"
+        out[name].extend(by_group[g])
+        count += len(by_group[g])
+    return out
+
+
 def build_dataset(input_dir, output_dir, source, model_path=None, color_mode="rgb", apply_clahe=False, splits=(0.8, 0.1, 0.1), class_id=0, class_name="cat_face", cheek=1.25, chin=0.35, include_ears=False, pad=0.05, preview=0, seed=42, max_size=640, workers=None):
     random.seed(seed)
     if os.path.isdir(output_dir):
@@ -134,27 +190,32 @@ def build_dataset(input_dir, output_dir, source, model_path=None, color_mode="rg
     items = []
     
     if source == "annotation":
-        # The Kaggle copy of the Crawford dataset holds every image twice (CAT_00..CAT_06 and cats/). Duplicates
-        # would overwrite each other and leak the same image into train and val, so each image is kept once
-        # (same file name and size = same image); different images sharing a name get their folder as prefix.
-        seen, names, n_found = set(), set(), 0
+        # The Kaggle copy of the Crawford dataset holds most images twice (CAT_00..CAT_06 and cats/), some under
+        # different names. Identical files (same md5) are kept once; near-duplicates (dHash distance <= 4) are
+        # grouped and always put into the same split, so no image leaks from train into val or test.
+        candidates = []
         for root, dirs, files in os.walk(input_dir):
             dirs.sort()
             for f in sorted(files):
                 if f.lower().endswith(('.jpg', '.jpeg', '.png')):
                     img_path = os.path.join(root, f)
-                    cat_path = img_path + ".cat"
-                    if not os.path.exists(cat_path):
-                        continue
-                    n_found += 1
-                    key = (f, os.path.getsize(img_path))
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    out_name = f if f not in names else f"{os.path.basename(root)}_{f}"
-                    names.add(out_name)
-                    items.append((img_path, cat_path, out_name))
-        print(f"Found {n_found} images with .cat annotations, {len(items)} unique (duplicates skipped).")
+                    if os.path.exists(img_path + ".cat"):
+                        candidates.append(img_path)
+        with Pool(workers or os.cpu_count() or 1) as pool:
+            hashed = pool.map(_content_hashes, candidates, chunksize=64)
+        seen, names, hashes = set(), set(), []
+        for img_path, md5, dh in hashed:
+            if md5 in seen:
+                continue
+            seen.add(md5)
+            f = os.path.basename(img_path)
+            out_name = f if f not in names else f"{os.path.basename(os.path.dirname(img_path))}_{f}"
+            names.add(out_name)
+            items.append((img_path, img_path + ".cat", out_name))
+            hashes.append(dh)
+        groups = group_near_duplicates(hashes)
+        print(f"Found {len(candidates)} images with .cat annotations, {len(items)} unique by content, "
+              f"{len(set(groups))} groups after merging near-duplicates.")
     elif source == "model":
         if not model_path:
             raise ValueError("model_path must be provided when source='model'")
@@ -165,16 +226,16 @@ def build_dataset(input_dir, output_dir, source, model_path=None, color_mode="rg
                     items.append(os.path.join(root, f))
         print(f"Found {len(items)} images to process with model.")
 
-    random.shuffle(items)
-    n_total = len(items)
-    n_train = int(n_total * splits[0])
-    n_val = int(n_total * splits[1])
-    
-    dataset_splits = {
-        "train": items[:n_train],
-        "val": items[n_train:n_train + n_val],
-        "test": items[n_train + n_val:]
-    }
+    if source == "annotation":
+        dataset_splits = split_groups(items, groups, splits, seed)
+    else:
+        random.shuffle(items)
+        n_total = len(items)
+        n_train = int(n_total * splits[0])
+        n_val = int(n_total * splits[1])
+        dataset_splits = {"train": items[:n_train], "val": items[n_train:n_train + n_val],
+                          "test": items[n_train + n_val:]}
+    print("Split: " + ", ".join(f"{k} {len(v)}" for k, v in dataset_splits.items()))
 
     channels = 1 if color_mode == "grayscale" else 3
 
