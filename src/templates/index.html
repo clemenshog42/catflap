@@ -227,6 +227,7 @@ async function refreshClips() {
     $('rec-info').textContent = r.enabled
       ? (r.in_ram ? `${r.count} clips waiting for upload (RAM) · ${r.total} of ${r.limit}`
                   : `${r.count} clips · ${r.total} of ${r.limit} used`) + (r.dropbox ? ` · Dropbox: ${r.dropbox}` : '')
+        + (r.dropbox_free ? ` · ${r.dropbox_free} free` : '') + (r.cleanup ? ` · cleanup: ${r.cleanup}` : '')
       : 'Recording is off';
   } catch (e) {}
 }

@@ -8,6 +8,7 @@ On the Pi the folder is in RAM (/dev/shm), so the USB stick is not worn by video
 there until the DropboxUploader has uploaded it, then it is deleted. The oldest clips are dropped when the
 folder grows above max_bytes (e.g. while Dropbox is unreachable).
 """
+import calendar
 import json
 import os
 import queue
@@ -17,6 +18,7 @@ import time
 import cv2
 
 CLIP_FPS = 5.0  # roughly the detection rate on the Pi; only affects playback speed
+CAT_DECISIONS = ("prey", "clean", "face")  # clips with a cat; kept longer than nocat clips when Dropbox is full
 
 
 def human_size(n):
@@ -178,7 +180,8 @@ class DropboxUploader:
 
     RETRIES = 5
 
-    def __init__(self, env_file, folder="/catflap", delete_after=True, retry_wait=30):
+    def __init__(self, env_file, folder="/catflap", delete_after=True, retry_wait=30,
+                 keep_days=30, min_free_bytes=300 * 1024 ** 2, cleanup_interval=6 * 3600):
         import requests  # installed with ultralytics
         self.requests = requests
         self.folder = folder.rstrip("/")
@@ -189,6 +192,7 @@ class DropboxUploader:
         self.retry_wait = retry_wait
         self.token, self.token_expires = None, 0
         self.q = queue.Queue()
+        self.cleaner = DropboxCleaner(self, keep_days, min_free_bytes, cleanup_interval)
         if self.enabled:
             threading.Thread(target=self._run, daemon=True).start()
 
@@ -231,6 +235,8 @@ class DropboxUploader:
             "Authorization": f"Bearer {self._access_token()}",
             "Content-Type": "application/octet-stream",
             "Dropbox-API-Arg": json.dumps({"path": f"{self.folder}/{os.path.basename(path)}", "mode": "overwrite"})})
+        if r.status_code == 409 and "insufficient_space" in r.text:
+            raise InsufficientSpace("Dropbox is full")
         r.raise_for_status()
 
     def upload_clip(self, mp4_path):
@@ -245,6 +251,10 @@ class DropboxUploader:
                         self._upload(path)
                         done.add(path)
                 break
+            except InsufficientSpace as e:
+                print(f"[Dropbox] Upload of {os.path.basename(mp4_path)} failed: {e}, cleaning up")
+                self.status = "Dropbox full, cleaning up"
+                self.cleaner.run(force_space=True)
             except Exception as e:
                 self.status = f"error ({type(e).__name__}), retrying"
                 print(f"[Dropbox] Upload of {os.path.basename(mp4_path)} failed: {e}")
@@ -262,9 +272,13 @@ class DropboxUploader:
                     pass
         return True
 
-    def process_next(self):
-        """Takes one clip from the queue and uploads it; a failed clip goes back to the end of the queue."""
-        path = self.q.get()
+    def process_next(self, timeout=None):
+        """Takes one clip from the queue and uploads it; a failed clip goes back to the end of the queue.
+        Returns without doing anything when no clip arrives within timeout seconds."""
+        try:
+            path = self.q.get(timeout=timeout)
+        except queue.Empty:
+            return
         if not os.path.exists(path):
             return  # dropped by the size limit in the meantime
         if not self.upload_clip(path):
@@ -272,4 +286,127 @@ class DropboxUploader:
 
     def _run(self):
         while True:
-            self.process_next()
+            if self.cleaner.due(time.time()):
+                self.cleaner.run()
+            self.process_next(timeout=60)
+
+
+class InsufficientSpace(Exception):
+    pass
+
+
+class DropboxCleaner:
+    """Keeps the Dropbox folder from filling up (runs in the uploader thread).
+
+    1. Every clip (.mp4 + .json) older than keep_days is deleted.
+    2. While the account has less than min_free_bytes free: the oldest nocat clips are deleted first; clips with
+       a cat (prey / clean / face) only when no nocat clip is left.
+    Only files inside the uploader's folder are ever listed or deleted.
+    """
+
+    BATCH = 500  # paths per files/delete_batch call
+
+    def __init__(self, api, keep_days=30, min_free_bytes=300 * 1024 ** 2, interval=6 * 3600):
+        self.api = api  # DropboxUploader: token, requests, folder
+        self.keep_days = keep_days
+        self.min_free_bytes = min_free_bytes
+        self.interval = interval
+        self.last_run = float("-inf")
+        self.free_bytes = None
+        self.status = "not run yet"
+
+    def due(self, now):
+        return now - self.last_run >= self.interval
+
+    def _post(self, endpoint, payload):
+        r = self.api.requests.post(f"https://api.dropboxapi.com/2/{endpoint}", timeout=60, data=json.dumps(payload),
+                                   headers={"Authorization": f"Bearer {self.api._access_token()}",
+                                            "Content-Type": "application/json"})
+        r.raise_for_status()
+        return r.json()
+
+    def space(self):
+        """Free bytes in the account."""
+        usage = self._post("users/get_space_usage", None)
+        return usage["allocation"]["allocated"] - usage["used"]
+
+    @staticmethod
+    def clip_time(base, server_modified=None):
+        try:
+            return time.mktime(time.strptime(base[:15], "%Y%m%d_%H%M%S"))
+        except ValueError:
+            if server_modified:
+                return calendar.timegm(time.strptime(server_modified, "%Y-%m-%dT%H:%M:%SZ"))
+            return time.time()  # unknown: treated as new
+
+    def list_clips(self):
+        """Clips in the folder: list of dicts with base, paths, size, time, cat."""
+        res = self._post("files/list_folder", {"path": self.api.folder, "limit": 2000})
+        entries = res["entries"]
+        while res.get("has_more"):
+            res = self._post("files/list_folder/continue", {"cursor": res["cursor"]})
+            entries += res["entries"]
+        clips = {}
+        for e in entries:
+            if e.get(".tag") != "file":
+                continue
+            base = e["name"].rsplit(".", 1)[0]
+            if base.endswith(".partial"):
+                base = base[:-8] + "_partial"  # half-written leftover: counts as nocat
+            c = clips.setdefault(base, {"base": base, "paths": [], "size": 0,
+                                        "time": self.clip_time(base, e.get("server_modified")),
+                                        "cat": base.rsplit("_", 1)[-1] in CAT_DECISIONS})
+            c["paths"].append(e["path_display"])
+            c["size"] += e.get("size", 0)
+        return list(clips.values())
+
+    @staticmethod
+    def plan_deletions(clips, now, free_bytes, keep_days, min_free_bytes):
+        """Clips to delete: all older than keep_days (0 = no age limit), then oldest nocat before oldest cat
+        clips until min_free_bytes would be free."""
+        old = [c for c in clips if keep_days > 0 and now - c["time"] > keep_days * 86400]
+        delete = list(old)
+        free = free_bytes + sum(c["size"] for c in old)
+        for c in sorted((c for c in clips if c not in old), key=lambda c: (c["cat"], c["time"])):
+            if free >= min_free_bytes:
+                break
+            delete.append(c)
+            free += c["size"]
+        return delete
+
+    def delete(self, paths):
+        for i in range(0, len(paths), self.BATCH):
+            chunk = paths[i:i + self.BATCH]
+            res = self._post("files/delete_batch", {"entries": [{"path": p} for p in chunk]})
+            job = res.get("async_job_id")
+            for _ in range(120):  # batches run as a job; wait up to ~2 min for it
+                if res.get(".tag") not in ("async_job_id", "in_progress"):
+                    break
+                time.sleep(1)
+                res = self._post("files/delete_batch/check", {"async_job_id": job})
+            if res.get(".tag") == "failed":
+                raise RuntimeError(f"delete_batch failed: {res}")
+
+    def run(self, dry_run=False, force_space=False):
+        """One cleanup; returns the clips (to be) deleted. Errors are logged and retried at the next run.
+        force_space: the account is full (upload refused), free space as reported may lag behind."""
+        self.last_run = time.time()
+        try:
+            free = self.space()
+            if force_space:
+                free = min(free, 0)
+            clips = self.list_clips()
+            delete = self.plan_deletions(clips, time.time(), free, self.keep_days, self.min_free_bytes)
+            freed = sum(c["size"] for c in delete)
+            if delete and not dry_run:
+                self.delete([p for c in delete for p in c["paths"]])
+            self.free_bytes = free + (0 if dry_run else freed)
+            self.status = (f"{'would delete' if dry_run else 'deleted'} {len(delete)} clips "
+                           f"({human_size(freed)}) at {time.strftime('%H:%M')}")
+            print(f"[Dropbox] Cleanup: {self.status}, {len(clips)} clips in {self.api.folder}, "
+                  f"free {human_size(self.free_bytes)}")
+            return delete
+        except Exception as e:
+            self.status = f"cleanup error ({type(e).__name__})"
+            print(f"[Dropbox] Cleanup failed: {e}")
+            return []

@@ -1,10 +1,11 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 
 import numpy as np
-from recorder import ClipRecorder, DropboxUploader
+from recorder import ClipRecorder, DropboxUploader, DropboxCleaner
 
 
 def frame(v=0, channels=3):
@@ -169,6 +170,22 @@ class TestDropboxUploader(unittest.TestCase):
         self.assertEqual(up.uploaded, [])
         self.assertEqual(up.pending, 0)
 
+    def test_full_dropbox_triggers_cleanup_then_retry(self):
+        from recorder import InsufficientSpace
+        up = FakeUploader()
+        path = self._clip(up)
+        runs, real_upload = [], up._upload
+
+        def upload(p):
+            if not runs:
+                raise InsufficientSpace("Dropbox is full")
+            real_upload(p)
+        up._upload = upload
+        up.cleaner.run = lambda **kw: runs.append(kw)
+        self.assertTrue(up.upload_clip(path))
+        self.assertEqual(runs, [{"force_space": True}])
+        self.assertEqual(os.listdir(self.dir), [])
+
     def test_restart_requeues_finished_clips_and_drops_partial(self):
         path = self._clip(None)
         with open(os.path.join(self.dir, "20990101_000000.partial.mp4"), "wb") as f:
@@ -177,6 +194,129 @@ class TestDropboxUploader(unittest.TestCase):
         ClipRecorder(self.dir, uploader=up)
         self.assertEqual(up.queued, [path])
         self.assertFalse(any(".partial" in f for f in os.listdir(self.dir)))
+
+
+DAY = 86400
+MB = 1024 ** 2
+
+
+def clip(base, days_old, size=MB, now=1_000_000_000):
+    return {"base": base, "paths": [f"/catflap/{base}.json", f"/catflap/{base}.mp4"], "size": size,
+            "time": now - days_old * DAY, "cat": base.rsplit("_", 1)[-1] in ("prey", "clean", "face")}
+
+
+class TestCleanupPlan(unittest.TestCase):
+    NOW = 1_000_000_000
+    plan = staticmethod(DropboxCleaner.plan_deletions)
+
+    def test_nothing_when_new_and_enough_space(self):
+        clips = [clip("a_nocat", 1), clip("b_prey", 5)]
+        self.assertEqual(self.plan(clips, self.NOW, 1000 * MB, 30, 300 * MB), [])
+
+    def test_older_than_keep_days_deleted_even_cat_clips(self):
+        clips = [clip("old_prey", 31), clip("old_nocat", 40), clip("new_nocat", 29)]
+        names = [c["base"] for c in self.plan(clips, self.NOW, 1000 * MB, 30, 300 * MB)]
+        self.assertEqual(sorted(names), ["old_nocat", "old_prey"])
+
+    def test_low_space_deletes_oldest_nocat_before_cat(self):
+        clips = [clip("c1_prey", 20), clip("n1_nocat", 10), clip("n2_nocat", 5), clip("c2_face", 1)]
+        names = [c["base"] for c in self.plan(clips, self.NOW, 298 * MB, 30, 300 * MB)]
+        self.assertEqual(names, ["n1_nocat", "n2_nocat"])  # cat clip from day 20 stays
+
+    def test_cat_clips_only_when_no_nocat_left(self):
+        clips = [clip("c1_prey", 20), clip("n1_nocat", 10), clip("c2_face", 1)]
+        names = [c["base"] for c in self.plan(clips, self.NOW, 298 * MB, 30, 300 * MB)]
+        self.assertEqual(names, ["n1_nocat", "c1_prey"])
+
+    def test_age_deletions_count_towards_space(self):
+        clips = [clip("old_nocat", 31, size=5 * MB), clip("new_nocat", 1)]
+        names = [c["base"] for c in self.plan(clips, self.NOW, 296 * MB, 30, 300 * MB)]
+        self.assertEqual(names, ["old_nocat"])
+
+    def test_keep_days_zero_is_off(self):
+        self.assertEqual(self.plan([clip("x_nocat", 999)], self.NOW, 1000 * MB, 0, 300 * MB), [])
+
+
+class FakeResponse:
+    def __init__(self, data, status=200):
+        self.data, self.status_code, self.text = data, status, json.dumps(data)
+
+    def json(self):
+        return self.data
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(self.status_code)
+
+
+class FakeDropbox:
+    """Answers the Dropbox endpoints the cleaner uses; records the deleted paths."""
+
+    def __init__(self, entries, free):
+        self.entries, self.free, self.deleted, self.batches = entries, free, [], 0
+
+    def post(self, url, data=None, headers=None, timeout=None):
+        endpoint = url.split("/2/", 1)[1]
+        body = json.loads(data) if data else None
+        if endpoint == "users/get_space_usage":
+            return FakeResponse({"allocation": {"allocated": 2000 * MB}, "used": 2000 * MB - self.free})
+        if endpoint == "files/list_folder":
+            return FakeResponse({"entries": self.entries[:3], "cursor": "c", "has_more": len(self.entries) > 3})
+        if endpoint == "files/list_folder/continue":
+            return FakeResponse({"entries": self.entries[3:], "has_more": False})
+        if endpoint == "files/delete_batch":
+            self.batches += 1
+            self.deleted += [e["path"] for e in body["entries"]]
+            return FakeResponse({".tag": "async_job_id", "async_job_id": "j"})
+        if endpoint == "files/delete_batch/check":
+            return FakeResponse({".tag": "complete", "entries": []})
+        raise AssertionError(endpoint)
+
+
+class TestCleanerRun(unittest.TestCase):
+    def _cleaner(self, fake):
+        up = DropboxUploader(os.path.join(tempfile.gettempdir(), "does_not_exist.env"))
+        up.requests = fake
+        up._access_token = lambda: "token"
+        return up.cleaner
+
+    @staticmethod
+    def _entry(name, size=MB):
+        return {".tag": "file", "name": name, "path_display": "/catflap/" + name, "size": size,
+                "server_modified": "2026-12-01T00:00:00Z"}
+
+    def test_deletes_old_clips_json_and_mp4_together(self):
+        old = time.strftime("%Y%m%d_%H%M%S", time.localtime(time.time() - 40 * DAY))
+        new = time.strftime("%Y%m%d_%H%M%S", time.localtime(time.time() - 2 * DAY))
+        entries = [self._entry(f"{old}_nocat.json"), self._entry(f"{old}_nocat.mp4"),
+                   self._entry(f"{new}_prey.json"), self._entry(f"{new}_prey.mp4"),
+                   self._entry(f"{old}.partial.mp4"), {".tag": "folder", "name": "sub", "path_display": "/catflap/sub"}]
+        fake = FakeDropbox(entries, free=1000 * MB)
+        deleted = self._cleaner(fake).run()
+        self.assertEqual(len(deleted), 2)
+        self.assertEqual(sorted(fake.deleted), sorted(["/catflap/" + e["name"] for e in entries[:2] + entries[4:5]]))
+
+    def test_dry_run_deletes_nothing(self):
+        old = time.strftime("%Y%m%d_%H%M%S", time.localtime(time.time() - 40 * DAY))
+        fake = FakeDropbox([self._entry(f"{old}_nocat.mp4")], free=1000 * MB)
+        self.assertEqual(len(self._cleaner(fake).run(dry_run=True)), 1)
+        self.assertEqual(fake.deleted, [])
+
+    def test_large_deletion_is_chunked(self):
+        old = time.localtime(time.time() - 40 * DAY)
+        entries = [self._entry(time.strftime("%Y%m%d_%H%M", old) + f"{i % 60:02d}_n{i}_nocat.mp4") for i in range(1200)]
+        fake = FakeDropbox(entries, free=1000 * MB)
+        self._cleaner(fake).run()
+        self.assertEqual(len(fake.deleted), 1200)
+        self.assertEqual(fake.batches, 3)
+
+    def test_error_is_caught(self):
+        class Broken:
+            def post(self, *a, **k):
+                raise ConnectionError("offline")
+        cleaner = self._cleaner(Broken())
+        self.assertEqual(cleaner.run(), [])
+        self.assertIn("error", cleaner.status)
 
 
 if __name__ == '__main__':

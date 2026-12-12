@@ -468,6 +468,9 @@ def list_recordings():
         "in_ram": recorder.directory.startswith("/dev/shm"),
         "dropbox": recorder.uploader.status if recorder.uploader is not None else None,
         "pending": recorder.uploader.pending if recorder.uploader is not None else None,
+        "cleanup": recorder.uploader.cleaner.status if recorder.uploader is not None and recorder.uploader.enabled else None,
+        "dropbox_free": human_size(recorder.uploader.cleaner.free_bytes)
+                        if recorder.uploader is not None and recorder.uploader.cleaner.free_bytes is not None else None,
         "clips": [{"name": name, "size": human_size(size), "decision": decision,
                    "faces": _clip_faces(name),
                    "label": time.strftime("%d.%m. %H:%M:%S", time.localtime(mtime))}
@@ -607,12 +610,16 @@ if __name__ == "__main__":
     parser.add_argument("--record-max-minutes", type=float, default=5.0, help="Maximum length of one clip")
     parser.add_argument("--dropbox-env", type=str, default=os.path.join(code_dir, "dropbox.env"),
                         help="File with DROPBOX_APP_KEY / DROPBOX_APP_SECRET / DROPBOX_REFRESH_TOKEN; upload is off without it")
+    parser.add_argument("--dropbox-keep-days", type=float, default=30.0, help="Clips older than this are deleted from Dropbox (0 = keep)")
+    parser.add_argument("--dropbox-min-free-mb", type=float, default=300.0,
+                        help="Below this free space, the oldest Dropbox clips are deleted (nocat first, clips with a cat last)")
     args = parser.parse_args()
 
     system_monitor = SystemMonitor(disk_path=code_dir)
     thermal = ThermalGuard(pause_at=args.thermal_pause, resume_at=args.thermal_resume, min_pause=args.thermal_min_pause)
     if args.record:
-        uploader = DropboxUploader(args.dropbox_env)
+        uploader = DropboxUploader(args.dropbox_env, keep_days=args.dropbox_keep_days,
+                                   min_free_bytes=int(args.dropbox_min_free_mb * 1024 ** 2))
         recorder = ClipRecorder(os.path.abspath(args.record_dir), max_bytes=int(args.record_max_mb * 1024 ** 2),
                                 max_seconds=args.record_max_minutes * 60, uploader=uploader)
         print(f"[Recorder] Clips in {recorder.directory} (max {args.record_max_mb:.0f} MB), Dropbox: {uploader.status}")
