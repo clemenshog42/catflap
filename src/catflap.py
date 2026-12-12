@@ -109,6 +109,11 @@ class Catflap:
                         image = cv2.flip(image, -1)  # the lores image is not flipped: motion does not care
                     yield image
                 except Exception as e:
+                    if self.has_lores:
+                        # Never lose the camera over the motion stream: fall back to the main frame only
+                        print(f"[Catflap Sensor] lores stream failed ({e}), motion check uses the main frame")
+                        self.has_lores, self.last_lores = False, None
+                        continue
                     print(f"[Catflap Sensor] Camera stopped: {e}")
                     break
         elif self.cap is not None:
