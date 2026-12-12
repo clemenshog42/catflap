@@ -32,22 +32,29 @@ def draw_info(frame, box, track_id, state, prey_conf, cat_conf):
     cv2.putText(frame, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
 
 class CatFlapProcessor:
-    def __init__(self, save_uncertain_dir=None, use_tracking=True, history_length=30, threshold=0.3):
+    def __init__(self, save_uncertain_dir=None, use_tracking=True, history_length=30, threshold=0.3,
+                 classifier_path="models/prey_gray.tflite", color_mode_classifier="grayscale",
+                 apply_clahe_classifier=False, crop_pad=None, detector_path="models/cat_face_gray.tflite"):
         """Initializes the Cat Flap models, state machine, and configuration.
 
         use_tracking: True  -> ByteTrack assigns an ID per cat, each cat gets its own confidence history.
                       False -> all cats share one global history (Global Track ID 1), e.g. for very low FPS.
         history_length / threshold: state machine decision parameters (defaults = evaluated system 30 / 0.3).
+        classifier_path / color_mode_classifier / apply_clahe_classifier / crop_pad: prey model on the face crop.
+            Defaults = the evaluated segmentation model (prey_gray.tflite) with crop.CROP_PAD; the Pi server
+            passes its classification model (yolo-cls) and the padding that model was trained with.
         """
         self.use_tracking = use_tracking
         self.pipeline = CatFlapPipeline(
-            detector_path="models/cat_face_gray.tflite",  # export of cat_face.pt (greyscale, 1 channel), see export_pi.bat
-            classifier_path="models/prey_gray.tflite",    # export of prey_gray.pt (greyscale, 1 channel)
+            detector_path=detector_path,  # default: export of cat_face.pt (greyscale, 1 channel); the Pi passes its own
+            classifier_path=classifier_path,              # default: export of prey_gray.pt (greyscale, 1 channel)
             apply_clahe_detector=False,
-            apply_clahe_classifier=False,
+            apply_clahe_classifier=apply_clahe_classifier,
             color_mode_detector="grayscale",
-            color_mode_classifier="grayscale"
+            color_mode_classifier=color_mode_classifier
         )
+        if crop_pad is not None:
+            self.pipeline.crop_pad = tuple(crop_pad)  # read by run_prey_detector and the crop_inside check below
         # Relaxed ByteTrack: fewer ID switches at 8 FPS (see config/bytetrack_relaxed.yaml)
         self.pipeline.tracker = "config/bytetrack_relaxed.yaml"
         self.state_machine = StateMachine(history_length=history_length, threshold=threshold, max_missed_frames=30)

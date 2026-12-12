@@ -191,7 +191,8 @@ def check_thermal(now):
 
 def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_threshold=0.3,
                 motion_gate=True, motion_threshold=0.03, idle_after=5.0, probe=None, light_change=0.6,
-                motion_persist=2, motion_pixel_threshold=35):
+                motion_persist=2, motion_pixel_threshold=35, prey_model=None, prey_color="grayscale",
+                prey_clahe=False, prey_pad=None, face_model=None):
     """Background thread that continuously processes frames from the Catflap.
 
     With motion_gate, the detection pipeline only runs while something moves (or a cat is still tracked);
@@ -201,8 +202,13 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
     """
     global current_mode, processor
 
+    prey_kwargs = {"color_mode_classifier": prey_color, "apply_clahe_classifier": prey_clahe, "crop_pad": prey_pad}
+    if prey_model:
+        prey_kwargs["classifier_path"] = prey_model
+    if face_model:
+        prey_kwargs["detector_path"] = face_model
     processor = CatFlapProcessor(save_uncertain_dir=save_uncertain_dir, use_tracking=use_tracking,
-                                 history_length=history_length, threshold=prey_threshold)
+                                 history_length=history_length, threshold=prey_threshold, **prey_kwargs)
     # Subscribe to state changes to trigger the flap hardware
     processor.state_machine.subscribe(on_access_state_changed)
 
@@ -211,6 +217,8 @@ def camera_loop(save_uncertain_dir, use_tracking=True, history_length=10, prey_t
                               pixel_threshold=motion_pixel_threshold)
     gate = MotionGate(idle_after=idle_after)
     current_mode = MotionGate.ACTIVE if not motion_gate else gate.mode
+    print(f"[Config] prey_model={processor.pipeline.classifier_path} color={prey_color} clahe={prey_clahe} "
+          f"pad={getattr(processor.pipeline, 'crop_pad', 'CROP_PAD')}")
     print(f"[Config] history={history_length} prey_threshold={prey_threshold} "
           f"motion_gate={'on' if motion_gate else 'off'} motion_threshold={motion_threshold} "
           f"persist={motion_persist} pixel_threshold={motion_pixel_threshold} light_change={light_change} "
@@ -367,7 +375,8 @@ def get_status():
         cats = [{"id": tid, "state": t.current_state.value, "history": len(t.confidence_history)}
                 for tid, t in list(sm.tracks.items())]
         decision = sm.last_state.value if sm.last_state else None
-        params = {"history_length": sm.history_length, "prey_threshold": sm.threshold}
+        params = {"history_length": sm.history_length, "prey_threshold": sm.threshold,
+                  "prey_model": os.path.basename(processor.pipeline.classifier_path)}
     decision_time = None
     if last_decision["value"] is not None:
         # The last decision stays visible after the cat has left; includes training-mode openings
@@ -539,8 +548,18 @@ if __name__ == "__main__":
     parser.add_argument("--tuning", default="ov5647_noir.json",
                         help="libcamera tuning file (ov5647_noir.json for a camera without IR filter; '' = libcamera default)")
     parser.add_argument("--no-tracking", dest="no_tracking", action="store_true", help="Disable ByteTrack; all cats share one global history")
-    parser.add_argument("--history", type=int, default=10, help="Frames per cat before a decision (state machine history length)")
-    parser.add_argument("--prey-threshold", type=float, default=0.3, help="Mean prey confidence over the history from which a cat counts as carrying prey")
+    parser.add_argument("--history", type=int, default=5, help="Frames per cat before a decision (state machine history length)")
+    # Prey model on the face crop. The Pi uses the yolo-cls clean/prey classifier; the thesis evaluation keeps
+    # the segmentation model (prey_gray.tflite). Colour, CLAHE and padding must match how its training crops were made.
+    parser.add_argument("--prey-model", type=str, default="models/prey_cls.tflite", help="Prey model (classification or segmentation) run on the face crop")
+    parser.add_argument("--prey-color", choices=["grayscale", "rgb"], default="grayscale", help="Colour mode of the prey model's training crops")
+    parser.add_argument("--prey-clahe", action="store_true", help="Apply CLAHE to the crop (only if the training crops had it)")
+    # Face detector and prey padding belong together: the padding was fitted to this detector's boxes
+    # (src/prey_detection/padding_sweep.py, 3 seeds; the prey classifier was trained on these crops).
+    parser.add_argument("--face-model", type=str, default="models/cat_face_gray320.tflite", help="Cat face detector (greyscale TFLite)")
+    parser.add_argument("--prey-pad", type=float, nargs=3, metavar=("SIDES", "TOP", "BOTTOM"), default=[0.0, -0.2, 0.6],
+                        help="Crop padding relative to the face box (sides, top, bottom); fitted to --face-model")
+    parser.add_argument("--prey-threshold", type=float, default=0.85, help="Mean prey confidence over the history from which a cat counts as carrying prey (test videos: no prey <= 0.72, prey >= 0.915; recalibrate on Pi clips with tools/calibrate_prey_threshold.py)")
     parser.add_argument("--no-motion-gate", dest="motion_gate", action="store_false", help="Run detection on every frame instead of only after motion")
     parser.add_argument("--motion-threshold", type=float, default=0.03, help="Share of the image (0..1) the largest moving area must cover for --motion-persist checks in a row")
     parser.add_argument("--motion-persist", type=int, default=2, help="Checks in a row (5 per second while idle) that must show such an area")
@@ -600,7 +619,8 @@ if __name__ == "__main__":
         target=camera_loop,
         args=(args.save_uncertain if args.save_uncertain else None, not args.no_tracking,
               args.history, args.prey_threshold, args.motion_gate, args.motion_threshold, args.idle_after, probe,
-              args.light_change, args.motion_persist, args.motion_pixel_threshold),
+              args.light_change, args.motion_persist, args.motion_pixel_threshold,
+              args.prey_model, args.prey_color, args.prey_clahe, args.prey_pad, args.face_model),
         daemon=True # Daemon thread dies when the main Flask app dies
     )
     pipeline_thread.start()

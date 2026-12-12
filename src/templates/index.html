@@ -201,7 +201,7 @@ async function refresh() {
     $('s-cats').textContent = s.cats.length
       ? s.cats.map(c => `#${c.id} ${c.state.replaceAll('_', ' ').toLowerCase()} (${c.history}/${s.params.history_length})`).join(', ')
       : 'none';
-    if (s.params.history_length) $('params').textContent = `history ${s.params.history_length} · threshold ${s.params.prey_threshold}`;
+    if (s.params.history_length) $('params').textContent = `${s.params.prey_model || ''} · history ${s.params.history_length} · threshold ${s.params.prey_threshold}`;
     document.querySelectorAll('.mode').forEach(b => b.classList.toggle('active', b.dataset.mode === s.override));
     $('open-note').hidden = s.override !== 'open';
     $('train-note').hidden = s.override !== 'train';

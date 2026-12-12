@@ -11,7 +11,7 @@ except ImportError:
 from ultralytics import YOLO
 import json
 import zipfile
-from crop import crop_region, CROP_PAD
+from crop import crop_region, make_prey_crop, CROP_PAD
 
 
 def _export_metadata(model_path):
@@ -100,47 +100,12 @@ class CatFlapPipeline:
         if self.classifier is None:
             return 0.0, None
             
-        h, w = frame.shape[:2]
-        if getattr(self, 'use_asymmetric_crop', True):
-            # Extension of the face box relative to its size (see crop.py); can be overridden via self.crop_pad
-            (x1, y1, x2, y2), _ = crop_region(box, w, h, getattr(self, 'crop_pad', CROP_PAD))
-        else:
-            (x1, y1, x2, y2), _ = crop_region(box, w, h, (0.0, 0.0, 0.0))
-        
-        crop = frame[y1:y2, x1:x2]
-        
-        if crop.size == 0:
+        # Extension of the face box relative to its size (see crop.py); can be overridden via self.crop_pad
+        pad = getattr(self, 'crop_pad', CROP_PAD) if getattr(self, 'use_asymmetric_crop', True) else (0.0, 0.0, 0.0)
+        final_crop = make_prey_crop(frame, box, pad, self.color_mode_classifier, self.apply_clahe_classifier)
+        if final_crop is None:
             return 0.0, None
-            
-        ch, cw = crop.shape[:2]
-        max_dim = max(ch, cw)
-        
-        top_pad = (max_dim - ch) // 2
-        bottom_pad = max_dim - ch - top_pad
-        left_pad = (max_dim - cw) // 2
-        right_pad = max_dim - cw - left_pad
-        
-        square_crop = cv2.copyMakeBorder(
-            crop, 
-            top_pad, bottom_pad, left_pad, right_pad, 
-            cv2.BORDER_CONSTANT, 
-            value=[0, 0, 0]
-        )
-        
-        needs_gray = (self.color_mode_classifier == "grayscale")
-        
-        if self.apply_clahe_classifier:
-            gray_crop = cv2.cvtColor(square_crop, cv2.COLOR_BGR2GRAY)
-            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
-            gray_crop = clahe.apply(gray_crop)
-            final_crop = cv2.cvtColor(gray_crop, cv2.COLOR_GRAY2BGR)
-        else:
-            if needs_gray:
-                gray_crop = cv2.cvtColor(square_crop, cv2.COLOR_BGR2GRAY)
-                final_crop = cv2.cvtColor(gray_crop, cv2.COLOR_GRAY2BGR)
-            else:
-                final_crop = square_crop
-            
+
         # Models trained with 'channels: 1' (e.g. prey_gray.pt) expect a single-channel input
         if _input_channels(self.classifier, self.classifier_path) == 1 and final_crop.ndim == 3:
             final_crop = cv2.cvtColor(final_crop, cv2.COLOR_BGR2GRAY)[..., None]
@@ -150,7 +115,19 @@ class CatFlapPipeline:
         result = results[0]
         
         prey_conf = 0.0
-        
+
+        # Classification model (e.g. the Pi's yolo-cls clean/prey): probability of the prey class
+        if getattr(result, "probs", None) is not None:
+            probs = result.probs.data.cpu().numpy().ravel()
+            for cls_id, name in result.names.items():
+                if 'prey' in str(name).lower() and int(cls_id) < len(probs):
+                    prey_conf = max(prey_conf, float(probs[int(cls_id)]))
+            vis = final_crop if final_crop.ndim == 3 and final_crop.shape[2] == 3 else cv2.cvtColor(final_crop, cv2.COLOR_GRAY2BGR)
+            vis = vis.copy()
+            cv2.putText(vis, f"prey {prey_conf:.2f}", (5, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                        (0, 0, 255) if prey_conf >= 0.5 else (0, 255, 0), 2)
+            return prey_conf, vis
+
         # Object detection extraction logic
         if result.boxes is not None and len(result.boxes) > 0:
             for box_data in result.boxes:

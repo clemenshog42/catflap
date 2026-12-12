@@ -21,3 +21,29 @@ def crop_region(box, img_w, img_h, pad=CROP_PAD):
     cx2, cy2 = min(int(img_w), int(ex2)), min(int(img_h), int(ey2))
     cy1 = min(cy2 - 1, cy1)
     return (cx1, cy1, cx2, cy2), inside
+
+
+def make_prey_crop(frame, box, pad=CROP_PAD, color_mode="grayscale", apply_clahe=False):
+    """The image the prey model sees: the extended face box (crop_region), padded to a square with black
+    borders, converted to the colour mode. Used by the pipeline (models.py) and to build training crops
+    (prey_detection/padding_sweep.py), so both are identical. Returns a 3-channel BGR image or None."""
+    import cv2  # local import: crop_region is also used without OpenCV-heavy callers
+
+    h, w = frame.shape[:2]
+    (x1, y1, x2, y2), _ = crop_region(box, w, h, pad)
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    ch, cw = crop.shape[:2]
+    m = max(ch, cw)
+    top, left = (m - ch) // 2, (m - cw) // 2
+    square = cv2.copyMakeBorder(crop, top, m - ch - top, left, m - cw - left, cv2.BORDER_CONSTANT, value=[0, 0, 0])
+    if square.ndim == 2:
+        square = cv2.cvtColor(square, cv2.COLOR_GRAY2BGR)
+    if apply_clahe:
+        gray = cv2.cvtColor(square, cv2.COLOR_BGR2GRAY)
+        gray = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    if color_mode == "grayscale":
+        return cv2.cvtColor(cv2.cvtColor(square, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    return square
